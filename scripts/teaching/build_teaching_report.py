@@ -4,7 +4,6 @@
 Read the FIRST worksheet of each .xlsx workbook (the course attendance sheet).
 Other worksheets such as Header and RawData duplicate the same records.
 Retain the raw categories and create additional standardised faculty/user-type tables.
-Keep person-level data in memory only; save aggregate CSVs outside GitHub.
 
 Requirements: pandas, openpyxl.
 Environment: TEACHING_DATA_DIR (default ~/hpc-analysis-data/2026/teaching)
@@ -105,7 +104,6 @@ FACULTY_NAMES = {
     "Corporate Services": "Corporate Services",
 }
 
-# Do not infer professorial status from the generic Academic subgroup.
 # Student Class RP and TP denote research and taught postgraduates.
 EMPLOYEE_TYPES = {
     "AR (Res)": "Research staff",
@@ -236,6 +234,74 @@ def main() -> None:
     duplicates = int(all_rows.duplicated(key).sum())
     # Duplicate copies (e.g. overlapping Excel exports) are counted once.
     clean = all_rows.drop_duplicates(key, keep="first").copy()
+
+    # Broad teaching subject areas
+    def course_type(code):
+        code = str(code).strip().upper()
+
+        if code == "SWD1B":
+            return "R"
+        if code.startswith("SWD"):
+            return "Software development"
+        if code in ("HPC0", "HPC1"):
+            return "HPC"
+        return "Other / review"
+
+
+    course_types = [
+        "HPC",
+        "R",
+        "Software development",
+        "Other / review",
+    ]
+
+    clean["Course type"] = clean["Course"].map(course_type)
+
+    def course_type_table(category, metric):
+        if metric == "Unique attendees":
+            counts = clean.groupby(
+                [category, "Course type"]
+            )["Person"].nunique()
+            row_totals = clean.groupby(category)["Person"].nunique()
+            column_totals = clean.groupby("Course type")["Person"].nunique()
+            grand_total = clean["Person"].nunique()
+        else:
+            counts = clean.groupby([category, "Course type"]).size()
+            row_totals = clean.groupby(category).size()
+            column_totals = clean.groupby("Course type").size()
+            grand_total = len(clean)
+
+        table = counts.unstack(fill_value=0)
+        table = table.reindex(columns=course_types, fill_value=0)
+        table["All courses"] = row_totals
+        table.loc["TOTAL"] = [
+            int(column_totals.get(c, 0)) for c in course_types
+        ] + [int(grand_total)]
+
+        table.index.name = (
+            "Faculty" if category == "Faculty (standardised)"
+            else "User type"
+        )
+        return table.reset_index()
+
+    for category, prefix in (
+        ("Faculty (standardised)", "faculty"),
+        ("User type", "user_type"),
+    ):
+        for metric, suffix in (
+            ("Unique attendees", "unique_attendees"),
+            ("Attendance records", "attendance_records"),
+        ):
+            save(
+                course_type_table(category, metric),
+                f"{prefix}_by_course_type_{suffix}.csv"
+            )
+
+    save(grouped(clean, ["Course type"]), "annual_by_course_type.csv")
+    save(
+        grouped(clean, ["Month", "Course type"]),
+        "monthly_by_course_type.csv"
+    )
 
     save(pd.DataFrame(audit), "source_coverage.csv")
     save(grouped(clean, [] ).assign(Year=YEAR)[

@@ -36,7 +36,6 @@ METRIC_COLUMNS = [
 ]
 CAPACITY_COLUMNS = [
     "CPU-only mean allocated (%)", "GPU mean allocated (%)",
-    "Capacity-window hours",
 ]
 OUTPUT_COLUMNS = ["System", "Period", "Data coverage"] + METRIC_COLUMNS + CAPACITY_COLUMNS
 
@@ -53,6 +52,7 @@ def write_csv(path: Path, rows: list[dict[str, str]], columns: list[str]) -> Non
         writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
+
 
 def merge_system_rows(
     usage: list[dict[str, str]],
@@ -73,7 +73,6 @@ def merge_system_rows(
             output[field] = row.get(field, cap.get(field, ""))
         result.append(output)
     return result
-
 
 def fmt(value: str, decimal_places: int | None = None, suffix: str = "") -> str:
     if value is None or str(value).strip() == "":
@@ -108,12 +107,15 @@ def format_system(r: dict[str, str]) -> list[str]:
         fmt(r.get("GPU mean allocated (%)"), 2, "%"),
     ]
 
+
 def format_group(r: dict[str, str], group: str) -> list[str]:
     return [
         r["System"], r[group],
         fmt(r.get("Jobs submitted")),
         fmt(r.get("CPU-only core-hours"), 0),
+        fmt(r.get("CPU-only capacity share (%)"), 2, "%"),
         fmt(r.get("GPU device-hours"), 0),
+        fmt(r.get("GPU capacity share (%)"), 2, "%"),
         fmt(r.get("Unique active users (adjusted)")),
     ]
 
@@ -129,7 +131,6 @@ def last_covered_day(coverage_rows: list[dict[str, str]]) -> str:
     if not candidates:
         return "not specified"
     return str(max(candidates) - timedelta(days=1))
-
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -149,6 +150,20 @@ def main() -> None:
     for input_name in INPUT_FILES.values():
         if not (source / input_name).is_file():
             raise SystemExit(f"Missing input file: {source / input_name}")
+    required_capacity_fields = {
+        "CPU-only core-hours (operational)", "GPU device-hours (operational)",
+        "CPU-only capacity share (%)", "GPU capacity share (%)",
+    }
+    for level in ("monthly", "yearly"):
+        for dimension in ("faculty", "user_type", "faculty_user_type"):
+            path = source / f"hpc_{level}_{dimension}.csv"
+            with path.open(newline="", encoding="utf-8-sig") as handle:
+                fieldnames = set(csv.DictReader(handle).fieldnames or [])
+            if not required_capacity_fields <= fieldnames:
+                raise SystemExit(
+                    f"Missing capacity columns in {path.name}. "
+                    "Rerun the updated build_hpc_monthly_report_v2.py first."
+                )
     target.mkdir(parents=True, exist_ok=True)
 
     monthly_system = merge_system_rows(monthly, monthly_capacity, coverage, annual=False)
@@ -191,21 +206,25 @@ def main() -> None:
         "",
         "## Annual faculty breakdown",
         "",
+        "Capacity percentages use maximum available operational capacity. Calder's "
+        "allocated-hour totals include pre-launch activity; its capacity percentages "
+        "use allocations from 12 October onwards.",
+        "",
         markdown_table(
-            ["System", "Faculty", "Jobs", "CPU-only core-h", "GPU device-h", "Unique submitters"],
+            ["System", "Faculty", "Jobs", "CPU-only core-h", "CPU capacity", "GPU device-h", "GPU capacity", "Unique submitters"],
             [format_group(r, "Faculty") for r in sorted(annual_faculty, key=lambda r: (r["System"], r["Faculty"]))],
         ),
         "",
         "## Annual user-type breakdown",
         "",
         markdown_table(
-            ["System", "User type", "Jobs", "CPU-only core-h", "GPU device-h", "Unique submitters"],
+            ["System", "User type", "Jobs", "CPU-only core-h", "CPU capacity", "GPU device-h", "GPU capacity", "Unique submitters"],
             [format_group(r, "User type") for r in sorted(annual_types, key=lambda r: (r["System"], r["User type"]))],
         ),
         "",
         "## Detailed tables",
         "",
-        "The accompanying CSVs include monthly and annual breakdowns by faculty, user type, "
+        "The accompanying CSVs include monthly and annual breakdowns with allocated hours and capacity percentages by faculty, user type, "
         "and faculty × user type, separately for Aire and Calder. These are suitable "
         "for filtering/pivoting in Excel.",
         "",

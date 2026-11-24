@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Provisional Aire/Calder monthly HPC reporting from existing 2026 exports.
+"""Aire/Calder monthly HPC reporting from existing 2026 exports.
 
 CPU-only core-hours exclude CPU allocations made to GPU jobs/partitions.
 
-Run on Aire (where the historical gzip file is available), using private local
-inputs. No individual user records are written to output.
+Faculty/user-type tables include both allocated hours and percentage of
+theoretical operational system capacity; Calder percentages exclude prelaunch.
 
 HPC_DATA_DIR: folder containing *_jobs.txt, *_cpu_hours.txt, *_gpu_hours.txt.
 HPC_AIRE_HISTORICAL: historical compressed Aire accounting CSV.
@@ -224,9 +224,7 @@ def resource(system, row, user, metric, window_start, window_end):
         allocated = gpu_count(row.get('AllocTRES'))
     if allocated <= 0:
         return
-    # Report CPU core-hours only from CPU-only partitions. CPU allocations
-    # supporting GPU jobs do not belong in the CPU-only resource metric or
-    # its capacity-allocation numerator. GPU device-hours are unaffected.
+    # Report CPU core-hours only from CPU-only partitions.
     is_gpu_job = ('gpu' in str(row.get('Partition') or '').lower()
                   or gpu_count(row.get('AllocTRES')) > 0)
     if metric == 'cpu' and is_gpu_job:
@@ -292,8 +290,6 @@ if not HIST.exists():
 # The recent Aire export contains some pre-October submissions. They must
 # remain available for job counts and as username lookups, but an ID that is
 # already represented in the historical CSV must not be counted twice.
-# Keep only the small pre-October overlap candidates in memory rather than
-# retaining millions of historical JobIDs.
 print('Identifying recent Aire submissions before October...', flush=True)
 recent_pre_oct_ids = set()
 for row in make_reader(DATA / 'aire_jobs.txt'):
@@ -371,30 +367,60 @@ common_head = ['System', 'Period', 'Jobs submitted', 'CPU-only core-hours', 'GPU
 def fields(system, label, v):
     return [system, label, v.jobs, round(v.cpu, 1), round(v.gpu, 1), len(v.users_raw), len(v.users_adj)]
 
-def generate_grouped(level, columns, grouping):
+def capacity_window_hours(system, level, label):
+    """Hours in the defined operational reporting window for this system."""
+    if level == 'month':
+        period_start = datetime.strptime(label + '-01', '%Y-%m-%d')
+        period_end = (period_start + timedelta(days=32)).replace(day=1)
+    else:
+        period_start = datetime(int(label), 1, 1)
+        period_end = datetime(int(label) + 1, 1, 1)
+    operational_start = START if system == 'Aire' else CALDER_LAUNCH
+    return max(0.0, (min(END, period_end) - max(operational_start, period_start)).total_seconds() / 3600)
+
+
+def capacity_percent(operational_hours, system, hours, devices):
+    """Fraction of the system's maximum possible allocation (not actual usage share)."""
+    return round(100 * operational_hours / (devices[system] * hours), 2) if hours else ''
+
+
+def generate_grouped(level, columns, grouping, include_capacity=False):
     groups = defaultdict(list)
     for (period, system, label, fac, typ), v in rows.items():
         if period != level:
             continue
         groups[(system, label, *grouping(fac, typ))].append(v)
-    records = [common_head[:2] + columns + common_head[2:]]
+    capacity_columns = (['CPU-only core-hours (operational)',
+                         'GPU device-hours (operational)',
+                         'CPU-only capacity share (%)',
+                         'GPU capacity share (%)'] if include_capacity else [])
+    records = [common_head[:2] + columns + common_head[2:] + capacity_columns]
     for key, values in sorted(groups.items()):
         s, label, *group_cols = key
-        records.append([s, label] + group_cols + fields(s, label, joined_totals(values))[2:])
+        v = joined_totals(values)
+        record = [s, label] + group_cols + fields(s, label, v)[2:]
+        if include_capacity:
+            # Total allocated hours include pre-launch Calder activity, but
+            # capacity percentages have a matching operational numerator AND denominator.
+            hours = capacity_window_hours(s, level, label)
+            record += [round(v.cpu_only_op, 1), round(v.gpu_op, 1),
+                       capacity_percent(v.cpu_only_op, s, hours, CORES),
+                       capacity_percent(v.gpu_op, s, hours, GPUS)]
+        records.append(record)
     return records
 
 for level in ['month', 'year']:
     system_data = generate_grouped(level, [], lambda fac, typ: ())
-    faculty_data = generate_grouped(level, ['Faculty'], lambda fac, typ: (fac,))
-    type_data = generate_grouped(level, ['User type'], lambda fac, typ: (typ,))
-    both_data = generate_grouped(level, ['Faculty', 'User type'], lambda fac, typ: (fac, typ))
+    faculty_data = generate_grouped(level, ['Faculty'], lambda fac, typ: (fac,), include_capacity=True)
+    type_data = generate_grouped(level, ['User type'], lambda fac, typ: (typ,), include_capacity=True)
+    both_data = generate_grouped(level, ['Faculty', 'User type'], lambda fac, typ: (fac, typ), include_capacity=True)
     write_csv(f'hpc_{level}ly_system.csv', system_data)
     write_csv(f'hpc_{level}ly_faculty.csv', faculty_data)
     write_csv(f'hpc_{level}ly_user_type.csv', type_data)
     write_csv(f'hpc_{level}ly_faculty_user_type.csv', both_data)
 
-    # Combined totals are safe for counts and resource-hours. The user sets
-    # are UNIONED, not added, so people using both systems count once.
+    # Combined totals are safe for counts and resource-hours. people using
+    # both systems count once.
     def combined_output(extra_columns, classify):
         groups = defaultdict(list)
         for (p, _s, label, fac, typ), value in rows.items():
@@ -418,9 +444,9 @@ for level in ['month', 'year']:
     write_csv(f'hpc_{level}ly_combined_faculty_user_type.csv',
               combined_output(['Faculty', 'User type'], lambda fac, typ: (fac, typ)))
 
-    # Capacity allocation is meaningful system-wide, with a denominator
+    # Capacity allocation is system-wide, with a denominator
     # matched to each month's operational window. Annual rates are weighted
-    # by capacity-hours, NOT averages of monthly percentages.
+    # by capacity-hours.
     cap_rows = [['System','Period','CPU-only mean allocated (%)', 'GPU mean allocated (%)',
                  'CPU-only allocated core-hours (operational)',
                  'GPU allocated device-hours (operational)', 'Capacity-window hours']]
@@ -428,16 +454,9 @@ for level in ['month', 'year']:
         system, label = r[:2]
         values = [v for (p, s, l, _f, _t), v in rows.items() if p == level and s == system and l == label]
         v = joined_totals(values)
-        if level == 'month':
-            period_start = datetime.strptime(label + '-01', '%Y-%m-%d')
-            period_end = (period_start + timedelta(days=32)).replace(day=1)
-        else:
-            period_start = datetime(int(label), 1, 1)
-            period_end = datetime(int(label)+1, 1, 1)
-        operational_start = START if system == 'Aire' else CALDER_LAUNCH
-        hours = max(0, (min(END, period_end) - max(operational_start, period_start)).total_seconds()/3600)
-        cpu_pct = round(100 * v.cpu_only_op / (CORES[system] * hours), 2) if hours else ''
-        gpu_pct = round(100 * v.gpu_op / (GPUS[system] * hours), 2) if hours else ''
+        hours = capacity_window_hours(system, level, label)
+        cpu_pct = capacity_percent(v.cpu_only_op, system, hours, CORES)
+        gpu_pct = capacity_percent(v.gpu_op, system, hours, GPUS)
         cap_rows.append([system, label, cpu_pct, gpu_pct, round(v.cpu_only_op, 1), round(v.gpu_op, 1), hours])
     write_csv(f'hpc_{level}ly_capacity_allocated.csv', cap_rows)
 
