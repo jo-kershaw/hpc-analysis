@@ -1,0 +1,24 @@
+
+{
+  "system": "Calder",
+  "analysis_start": "2026-11-24",
+  "cpu_only_cores": 12544,
+  "gpus": 56,
+  "phases": [
+    {
+      "name": "Before fairshare",
+      "start": "2026-11-24",
+      "end": "2026-12-01"
+    },
+    {
+      "name": "Fairshare only",
+      "start": "2026-12-02",
+      "end": "2026-12-04"
+    },
+    {
+      "name": "Fairshare and revised backfill",
+      "start": "2026-12-05",
+      "end": "2026-12-12"
+    }
+  ]
+}
